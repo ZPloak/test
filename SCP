@@ -1,0 +1,194 @@
+print("Script running")
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+
+local npc = script.Parent
+local humanoid = npc:WaitForChild("Humanoid")
+local root = npc:WaitForChild("HumanoidRootPart")
+
+-- ===== CONFIGURATION =====
+local MOVEMENT_SPEED = 16
+local RECORD_DELAY = 0.05
+local QUEUE_LIMIT = 100
+
+local WAYPOINT_REACH_DISTANCE = 2.5
+local MIN_WAYPOINT_DISTANCE = 1.5
+
+local JUMP_HEIGHT_THRESHOLD = 2.5
+local JUMP_COOLDOWN = 0.6
+
+local ENABLE_MARKERS = true
+local MARKER_SIZE = 1
+local MARKER_COLOR = Color3.fromRGB(255, 0, 0)
+local MARKER_JUMP_COLOR = Color3.fromRGB(255, 255, 0)
+local MARKER_TRANSPARENCY = 0.5
+
+local CLEAR_QUEUE_AFTER_IDLE = 2.0
+-- =========================
+
+local positionQueue = {}
+local lastJumpTime = 0
+local lastRecordedPos = nil
+local lastWaypointAddedTime = tick()
+
+local lastTarget = nil
+
+-- Helper: get closest player
+local function getClosestPlayer()
+	local closest = nil
+	local shortestDistance = math.huge
+
+	for _, player in pairs(Players:GetPlayers()) do
+		local char = player.Character
+		if char and char:FindFirstChild("HumanoidRootPart") then
+			local dist = (char.HumanoidRootPart.Position - root.Position).Magnitude
+			if dist < shortestDistance then
+				shortestDistance = dist
+				closest = player
+			end
+		end
+	end
+
+	return closest
+end
+
+-- Create marker
+local function createMarker(position, isJump)
+	local part = Instance.new("Part")
+	part.Size = Vector3.new(MARKER_SIZE, MARKER_SIZE, MARKER_SIZE)
+	part.Position = position
+	part.Material = Enum.Material.Neon
+	part.Color = isJump and MARKER_JUMP_COLOR or MARKER_COLOR
+	part.Transparency = MARKER_TRANSPARENCY
+	part.Anchored = true
+	part.CanCollide = false
+	part.Parent = workspace
+	return part
+end
+
+-- Reset everything
+local function resetAllData()
+	for _, waypoint in ipairs(positionQueue) do
+		if waypoint.marker and waypoint.marker.Parent then
+			waypoint.marker:Destroy()
+		end
+	end
+
+	positionQueue = {}
+	lastRecordedPos = nil
+	lastWaypointAddedTime = tick()
+	lastJumpTime = 0
+end
+
+-- Jump helper
+local function tryJump(targetPos)
+	local now = tick()
+	if (now - lastJumpTime) < JUMP_COOLDOWN then return end
+
+	local heightDiff = targetPos.Y - root.Position.Y
+	if heightDiff > JUMP_HEIGHT_THRESHOLD then
+		humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+		lastJumpTime = now
+	end
+end
+
+-- Recording loop
+task.spawn(function()
+	while true do
+		local target = getClosestPlayer()
+
+		-- reset if target changes
+		if target ~= lastTarget then
+			resetAllData()
+			lastTarget = target
+		end
+
+		if target and target.Character then
+			local targetRoot = target.Character:FindFirstChild("HumanoidRootPart")
+			local targetHumanoid = target.Character:FindFirstChild("Humanoid")
+
+			-- reset if dead
+			if not targetHumanoid or targetHumanoid.Health <= 0 then
+				resetAllData()
+				lastTarget = nil
+				task.wait(RECORD_DELAY)
+				continue
+			end
+
+			if targetRoot then
+				local pos = targetRoot.Position
+				local state = targetHumanoid:GetState()
+
+				local isJumping = state == Enum.HumanoidStateType.Jumping
+					or state == Enum.HumanoidStateType.Freefall
+
+				if not lastRecordedPos or (pos - lastRecordedPos).Magnitude >= MIN_WAYPOINT_DISTANCE then
+					lastRecordedPos = pos
+					lastWaypointAddedTime = tick()
+
+					local marker = ENABLE_MARKERS and createMarker(pos, isJumping) or nil
+
+					table.insert(positionQueue, {
+						position = pos,
+						marker = marker,
+						jump = isJumping
+					})
+
+					while #positionQueue > QUEUE_LIMIT do
+						local oldest = table.remove(positionQueue, 1)
+						if oldest.marker and oldest.marker.Parent then
+							oldest.marker:Destroy()
+						end
+					end
+				end
+			end
+		else
+			resetAllData()
+			lastTarget = nil
+		end
+
+		-- idle clear
+		if #positionQueue > 0 and (tick() - lastWaypointAddedTime) >= CLEAR_QUEUE_AFTER_IDLE then
+			resetAllData()
+		end
+
+		task.wait(RECORD_DELAY)
+	end
+end)
+
+-- Movement loop
+RunService.Heartbeat:Connect(function()
+	if #positionQueue > 0 then
+		local targetWaypoint = positionQueue[1]
+		local dist = (root.Position - targetWaypoint.position).Magnitude
+
+		if dist < WAYPOINT_REACH_DISTANCE then
+			table.remove(positionQueue, 1)
+
+			if targetWaypoint.marker and targetWaypoint.marker.Parent then
+				targetWaypoint.marker:Destroy()
+			end
+		else
+			humanoid:MoveTo(targetWaypoint.position)
+			humanoid.WalkSpeed = MOVEMENT_SPEED
+
+			tryJump(targetWaypoint.position)
+
+			for i = 2, math.min(4, #positionQueue) do
+				if positionQueue[i].jump then
+					tryJump(positionQueue[i].position)
+					break
+				end
+			end
+		end
+	else
+		humanoid:MoveTo(root.Position)
+		humanoid.WalkSpeed = 0
+	end
+end)
+
+-- keep alive
+while true do
+	task.wait(1)
+end
